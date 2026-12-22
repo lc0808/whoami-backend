@@ -1,53 +1,50 @@
 import { Server, Socket } from "socket.io";
 import { RoomManager } from "../models/RoomManager.js";
 import { GameLogic } from "../models/GameLogic.js";
-import {
-  isValidRoomId,
-  isValidCharacterAssignment,
-} from "../utils/validators.js";
 import { findPlayerBySocketId } from "../utils/playerValidation.js";
 import { logger } from "../utils/logger.js";
-export function setupGameHandlers(io: Server, roomManager: RoomManager) {
+import { eventArgs } from "../protocol/schemas.js";
+import { registerEvent } from "../transport/registerEvent.js";
+import type { AppConfig } from "../config/env.js";
+
+/**
+ * Registra os eventos de partida (início, atribuição, fim e nova rodada, sync e ping).
+ */
+export function setupGameHandlers(
+  io: Server,
+  roomManager: RoomManager,
+  _config: AppConfig
+) {
   io.on("connection", (socket: Socket) => {
-    socket.on("ping", (callback) => {
-      try {
-        logger.info(`Ping received from ${socket.id}`);
-        if (typeof callback === "function") {
-          callback({ ok: true, timestamp: Date.now() });
-        }
-      } catch (error) {
-        logger.error(`Failed to handle ping: ${error}`);
-      }
-    });
+    const allow = socket.data.allow as () => boolean;
 
-    socket.on("start-game", (roomId) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code");
-          return;
-        }
+    registerEvent(
+      socket,
+      allow,
+      "ping",
+      eventArgs.none,
+      (_args, { ack }) => {
+        ack?.({ ok: true, timestamp: Date.now() });
+      },
+      { ackError: (error) => ({ ok: false, error }) }
+    );
 
+    registerEvent(
+      socket,
+      allow,
+      "start-game",
+      eventArgs.roomOnly,
+      ([roomId], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
-        }
+        if (!room) return fail("Room not found");
 
         const player = findPlayerBySocketId(room, socket.id);
-        if (!player) {
-          socket.emit("error", "Player not in room");
-          return;
-        }
-
-        if (room.ownerId !== player.id) {
-          socket.emit("error", "Only room owner can start game");
-          return;
-        }
-
-        if (!GameLogic.canStartGame(room)) {
-          socket.emit("error", "Need at least 2 players to start game");
-          return;
-        }
+        if (!player) return fail("Player not in room");
+        if (room.ownerId !== player.id)
+          return fail("Only room owner can start game");
+        if (room.gameState !== "waiting") return fail("Game already started");
+        if (!GameLogic.canStartGame(room))
+          return fail("Need at least 2 players to start game");
 
         if (room.gameMode === "preset") {
           GameLogic.assignPresetItems(room);
@@ -57,7 +54,6 @@ export function setupGameHandlers(io: Server, roomManager: RoomManager) {
           room.gameState = "assigning";
         }
 
-        roomManager.updateRoom(roomId, room);
         logger.game(`Game started in room ${roomId}`);
 
         for (const p of room.players) {
@@ -66,59 +62,32 @@ export function setupGameHandlers(io: Server, roomManager: RoomManager) {
             GameLogic.getPlayerView(room, p.id)
           );
         }
-      } catch (error) {
-        logger.error(`Failed to start game: ${error}`);
-        socket.emit("error", "Failed to start game");
       }
-    });
+    );
 
-    socket.on("assign-character", (roomId, targetPlayerId, character) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code");
-          return;
-        }
-
-        if (!isValidCharacterAssignment(character)) {
-          socket.emit("error", "Invalid character (empty or too long)");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "assign-character",
+      eventArgs.assignCharacter,
+      ([roomId, targetPlayerId, character], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
-        }
-
+        if (!room) return fail("Room not found");
         if (room.gameMode !== "custom") {
-          socket.emit(
-            "error",
-            "Character assignment only allowed in custom mode"
-          );
-          return;
+          return fail("Character assignment only allowed in custom mode");
         }
-
-        if (room.gameState !== "assigning") {
-          socket.emit("error", "Game is not in assignment phase");
-          return;
-        }
+        if (room.gameState !== "assigning")
+          return fail("Game is not in assignment phase");
 
         const assigningPlayer = findPlayerBySocketId(room, socket.id);
-        if (!assigningPlayer) {
-          socket.emit("error", "Player not in room");
-          return;
-        }
-
+        if (!assigningPlayer) return fail("Player not in room");
         if (!room.players.find((p) => p.id === targetPlayerId)) {
-          socket.emit("error", "Target player not in room");
-          return;
+          return fail("Target player not in room");
         }
-
         if (
           !GameLogic.canAssignItem(room, assigningPlayer.id, targetPlayerId)
         ) {
-          socket.emit("error", "Invalid target player or already assigned");
-          return;
+          return fail("Invalid target player or already assigned");
         }
 
         room.assignments.push({
@@ -127,18 +96,14 @@ export function setupGameHandlers(io: Server, roomManager: RoomManager) {
           assignedBy: assigningPlayer.id,
         });
 
-        roomManager.updateRoom(roomId, room);
-
         logger.game(
-          `Character "${character}" assigned to player in room ${roomId} by ${assigningPlayer.name}`
+          `Character assigned in room ${roomId} by ${assigningPlayer.name}`
         );
 
         io.to(roomId).emit("room-updated", room);
 
         if (GameLogic.allPlayersAssigned(room)) {
           room.gameState = "playing";
-          roomManager.updateRoom(roomId, room);
-
           logger.game(`All players assigned, starting game in room ${roomId}`);
 
           for (const p of room.players) {
@@ -148,126 +113,77 @@ export function setupGameHandlers(io: Server, roomManager: RoomManager) {
             );
           }
         }
-      } catch (error) {
-        logger.error(`Failed to assign character: ${error}`);
-        socket.emit("error", "Failed to assign character");
       }
-    });
+    );
 
-    socket.on("end-round", (data, callback) => {
-      try {
-        const { roomId } = data;
-
-        if (!isValidRoomId(roomId)) {
-          return callback({ error: "Invalid room code" });
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "end-round",
+      eventArgs.endRound,
+      ([{ roomId }], { ack, fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          return callback({ error: "Room not found" });
-        }
+        if (!room) return fail("Room not found");
 
         const player = findPlayerBySocketId(room, socket.id);
-        if (!player) {
-          return callback({ error: "Player not in room" });
-        }
-
-        if (room.gameState !== "playing") {
-          return callback({ error: "Game not in progress" });
-        }
+        if (!player) return fail("Player not in room");
+        if (room.ownerId !== player.id)
+          return fail("Only room owner can end round");
+        if (room.gameState !== "playing") return fail("Game not in progress");
 
         room.gameState = "finished";
-        roomManager.updateRoom(roomId, room);
-
         logger.game(`Round ${room.roundNumber} ended in room ${roomId}`);
 
         io.to(roomId).emit("round-ended", room);
+        ack?.({ success: true });
+      },
+      { ackError: (error) => ({ error }) }
+    );
 
-        callback({ success: true });
-      } catch (error) {
-        logger.error(`Failed to end round: ${error}`);
-        callback({ error: "Failed to end round" });
-      }
-    });
-
-    socket.on("start-new-round", (roomId) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "start-new-round",
+      eventArgs.roomOnly,
+      ([roomId], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
-        }
+        if (!room) return fail("Room not found");
 
         const player = findPlayerBySocketId(room, socket.id);
-        if (!player) {
-          socket.emit("error", "Player not in room");
-          return;
-        }
-
-        if (room.ownerId !== player.id) {
-          socket.emit("error", "Only room owner can start new round");
-          return;
-        }
+        if (!player) return fail("Player not in room");
+        if (room.ownerId !== player.id)
+          return fail("Only room owner can start new round");
+        if (room.gameState !== "finished")
+          return fail("Round still in progress");
 
         room.roundNumber += 1;
         room.assignments = [];
+        room.pairings = undefined;
         room.gameState = "waiting";
-
-        roomManager.updateRoom(roomId, room);
 
         logger.game(`New round ${room.roundNumber} started in room ${roomId}`);
 
         io.to(roomId).emit("room-updated", room);
         io.to(roomId).emit("round-started", { roundNumber: room.roundNumber });
-      } catch (error) {
-        logger.error(`Failed to start new round: ${error}`);
-        socket.emit("error", "Failed to start new round");
       }
-    });
+    );
 
-    socket.on("sync-room", (roomId, callback) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          return callback({
-            isSynced: false,
-            error: "Invalid room code",
-          });
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "sync-room",
+      eventArgs.roomOnly,
+      ([roomId], { ack }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          return callback({
-            isSynced: false,
-            error: "Room not found",
-          });
-        }
+        if (!room) return ack?.({ isSynced: false, error: "Room not found" });
 
         const player = findPlayerBySocketId(room, socket.id);
+        if (!player)
+          return ack?.({ isSynced: false, error: "Player not in room" });
 
-        if (!player) {
-          logger.info(`ℹ️ Sync request for room ${roomId} but no player found`);
-          return callback({
-            isSynced: false,
-            error: "Player not in room",
-            room,
-          });
-        }
-
-        logger.info(`✅ Room sync OK for player ${player.name} in ${roomId}`);
-        callback({
-          isSynced: true,
-          room,
-          playerId: player.id,
-        });
-      } catch (error) {
-        logger.error(`Failed to sync room: ${error}`);
-        callback({ isSynced: false, error: "Failed to sync" });
-      }
-    });
+        ack?.({ isSynced: true, room, playerId: player.id });
+      },
+      { ackError: (error) => ({ isSynced: false, error }) }
+    );
   });
 }
