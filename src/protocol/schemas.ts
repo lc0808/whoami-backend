@@ -9,15 +9,19 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-/** Código de sala: 6 caracteres maiúsculos/dígitos. */
-export const roomIdSchema = z.string().regex(/^[A-Z0-9]{6}$/);
+/** Código de sala: 6 caracteres maiúsculos/dígitos (aceita minúsculas e normaliza). */
+export const roomIdSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z0-9]{6}$/);
 
-/** Nome de jogador: 1–30 caracteres após trim, sem caracteres de controle. */
+/** Nome de jogador: 1–20 caracteres após trim, sem caracteres de controle. */
 export const playerNameSchema = z
   .string()
   .trim()
   .min(1)
-  .max(30)
+  .max(20)
   .refine((value) => !hasControlChars(value));
 
 /** Personagem escrito no modo personalizado: 1–50 caracteres após trim. */
@@ -38,21 +42,23 @@ export const presetCategorySchema = z.enum([
   "countries",
 ]);
 
-const playerIdSchema = z.string().min(1).max(64);
-
-/** Argumentos posicionais de cada evento do protocolo legado. */
-export const eventArgs = {
-  createRoom: z.tuple([
-    playerNameSchema,
-    gameModeSchema,
-    presetCategorySchema.nullish(),
-  ]),
-  joinRoom: z.tuple([roomIdSchema, playerNameSchema]),
-  rejoinRoom: z.tuple([
-    z.object({ roomId: roomIdSchema, playerId: playerIdSchema }),
-  ]),
-  roomOnly: z.tuple([roomIdSchema]),
-  assignCharacter: z.tuple([roomIdSchema, playerIdSchema, characterSchema]),
-  endRound: z.tuple([z.object({ roomId: roomIdSchema })]),
-  none: z.tuple([]),
+/** Payloads de entrada de cada evento do protocolo v2. */
+export const schemas = {
+  createRoom: z
+    .object({
+      name: playerNameSchema,
+      gameMode: gameModeSchema,
+      presetCategory: presetCategorySchema.optional(),
+    })
+    .refine((v) => v.gameMode !== "preset" || v.presetCategory !== undefined),
+  joinRoom: z.object({ roomId: roomIdSchema, name: playerNameSchema }),
+  kick: z.object({ playerId: z.string().min(1).max(64) }),
+  assign: z.object({ character: characterSchema }),
+  empty: z.object({}).optional(),
 };
+
+/** `auth` enviado pelo cliente no handshake. */
+export const handshakeSchema = z.object({
+  protocolVersion: z.number().int(),
+  sessionToken: z.string().min(1).max(128).optional(),
+});

@@ -1,7 +1,10 @@
 export interface Player {
   id: string;
   name: string;
-  socketId: string;
+  socketId: string | null;
+  connected: boolean;
+  connectedSince: number;
+  disconnectedAt?: number;
 }
 
 export interface PlayerAssignment {

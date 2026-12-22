@@ -15,4 +15,5 @@ export interface Room {
   pairings?: { [playerId: string]: string };
   roundNumber: number;
   createdAt: Date;
+  stateVersion: number;
 }

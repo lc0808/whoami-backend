@@ -4,7 +4,8 @@ export interface AppConfig {
   corsOrigins: string[];
   maxRooms: number;
   maxPlayers: number;
-  reconnectGraceMs: number;
+  hostTransferMs: number;
+  emptyRoomTtlMs: number;
   pingIntervalMs: number;
   pingTimeoutMs: number;
   maxPayloadBytes: number;
@@ -26,7 +27,8 @@ export function loadConfig(): AppConfig {
       .filter(Boolean),
     maxRooms: intFromEnv("MAX_ROOMS", 1000),
     maxPlayers: intFromEnv("MAX_PLAYERS", 20),
-    reconnectGraceMs: intFromEnv("RECONNECT_GRACE_PERIOD_MS", 60000),
+    hostTransferMs: intFromEnv("HOST_TRANSFER_MS", 60000),
+    emptyRoomTtlMs: intFromEnv("EMPTY_ROOM_TTL_MS", 10 * 60 * 1000),
     pingIntervalMs: intFromEnv("SOCKET_PING_INTERVAL", 25000),
     pingTimeoutMs: intFromEnv("SOCKET_PING_TIMEOUT", 60000),
     maxPayloadBytes: intFromEnv("MAX_PAYLOAD_BYTES", 16 * 1024),

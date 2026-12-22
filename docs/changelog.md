@@ -2,6 +2,20 @@
 
 ## Não lançado
 
+### Protocolo v2 (quebra compatibilidade — deploy junto com o front)
+- Eventos novos com ack `{ ok, data } | { ok: false, code }`: `room:create`, `room:join`, `room:leave`, `room:kick`, `game:start`, `game:assign`, `round:end`, `round:new` (ver `docs/protocolo-socket.md`).
+- Identidade por `sessionToken` secreto no handshake (`auth`); `rejoin-room` por `playerId` removido.
+- `room:snapshot` personalizado e versionado substitui `room-updated`, `game-started`, `round-ended` etc.; o jogador nunca recebe o próprio personagem antes do fim da rodada.
+
+### Reconexão
+- Queda não remove mais o jogador nem encerra a rodada; o token vale enquanto a sala existir.
+- Segunda aba assume a sessão (`session:replaced` na antiga).
+- Dono offline por `HOST_TRANSFER_MS` passa o comando ao conectado mais antigo.
+- Sala sem ninguém conectado por `EMPTY_ROOM_TTL_MS` é destruída.
+- Saída/remoção durante a atribuição refaz o pareamento em vez de encerrar a rodada.
+- Dono pode remover jogadores (`room:kick`) e encerrar a rodada durante a atribuição.
+- Nomes repetidos na mesma sala são recusados.
+
 ### Segurança
 - `end-round` agora exige ser o dono da sala; `start-new-round` só fora de partida; `start-game` só no lobby.
 - Todos os eventos validam argumentos com Zod; payload inválido responde `Invalid payload` (pelo ack, quando houver) em vez de lançar exceção.
