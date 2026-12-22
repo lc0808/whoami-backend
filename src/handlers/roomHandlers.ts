@@ -1,7 +1,9 @@
 import { Server, Socket } from "socket.io";
 import { RoomManager } from "../models/RoomManager.js";
 import { GameLogic } from "../models/GameLogic.js";
-import { isValidPlayerName, isValidRoomId } from "../utils/validators.js";
+import { eventArgs } from "../protocol/schemas.js";
+import { registerEvent } from "../transport/registerEvent.js";
+import type { AppConfig } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import { randomUUID } from "crypto";
 
@@ -16,10 +18,6 @@ interface PendingDisconnect {
 
 const pendingDisconnects = new Map<string, PendingDisconnect>();
 const MAX_PENDING_DISCONNECTS = 1000;
-const MAX_PLAYERS = 20;
-const RECONNECT_GRACE_PERIOD_MS = Number(
-  process.env.RECONNECT_GRACE_PERIOD_MS ?? 60000
-);
 
 function addPendingDisconnect(
   socketId: string,
@@ -39,7 +37,14 @@ function addPendingDisconnect(
   pendingDisconnects.set(socketId, disconnect);
 }
 
-export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
+/**
+ * Registra os eventos de sala (criar, entrar, reentrar, sair) e o tratamento de desconexão.
+ */
+export function setupRoomHandlers(
+  io: Server,
+  roomManager: RoomManager,
+  config: AppConfig
+) {
   io.on("connection", (socket: Socket) => {
     logger.socket(`Client connected: ${socket.id}`);
 
@@ -69,113 +74,74 @@ export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
 
     checkAndClearPending();
 
-    socket.on("create-room", (playerName, gameMode, presetCategory) => {
-      try {
-        if (!isValidPlayerName(playerName)) {
-          socket.emit("error", "Invalid player name");
-          return;
-        }
+    const allow = socket.data.allow as () => boolean;
 
-        if (!["preset", "custom"].includes(gameMode)) {
-          socket.emit("error", "Invalid game mode");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "create-room",
+      eventArgs.createRoom,
+      ([playerName, gameMode, presetCategory], { fail }) => {
         if (gameMode === "preset" && !presetCategory) {
-          socket.emit("error", "Preset category required for preset mode");
-          return;
+          return fail("Preset category required for preset mode");
         }
+        if (roomManager.isFull()) return fail("Server is full");
 
         const playerId = randomUUID();
         const room = roomManager.createRoom(
           playerId,
           playerName,
           gameMode,
-          presetCategory
+          presetCategory ?? undefined
         );
 
-        const player = room.players[0];
-        player.socketId = socket.id;
-
+        room.players[0].socketId = socket.id;
         socket.join(room.id);
 
-        logger.success(
-          `Room created: ${room.id} by ${playerName} (${gameMode})`
-        );
-
+        logger.success(`Room created: ${room.id} (${gameMode})`);
         socket.emit("room-created", room);
-      } catch (error) {
-        logger.error(`Failed to create room: ${error}`);
-        socket.emit("error", "Failed to create room");
       }
-    });
+    );
 
-    socket.on("join-room", (roomId, playerName) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code format");
-          return;
-        }
-
-        if (!isValidPlayerName(playerName)) {
-          socket.emit("error", "Invalid player name");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "join-room",
+      eventArgs.joinRoom,
+      ([roomId, playerName], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
+        if (!room) return fail("Room not found");
+        if (room.gameState !== "waiting") return fail("Game already started");
+        if (room.players.length >= config.maxPlayers) {
+          return fail(`Room is full (max ${config.maxPlayers} players)`);
         }
 
-        if (room.gameState !== "waiting") {
-          socket.emit("error", "Game already started");
-          return;
-        }
-
-        if (room.players.length >= MAX_PLAYERS) {
-          socket.emit("error", `Room is full (max ${MAX_PLAYERS} players)`);
-          return;
-        }
-
-        const playerId = randomUUID();
-        const player = { id: playerId, name: playerName, socketId: socket.id };
-
+        const player = {
+          id: randomUUID(),
+          name: playerName,
+          socketId: socket.id,
+        };
         roomManager.addPlayer(roomId, player);
         socket.join(roomId);
 
-        logger.success(`Player ${playerName} joined room ${roomId}`);
+        logger.success(`Player joined room ${roomId}`);
 
-        const updatedRoom = roomManager.getRoom(roomId)!;
-
-        socket.emit("room-updated", updatedRoom);
-        io.to(roomId).emit("player-joined", updatedRoom);
-      } catch (error) {
-        logger.error(`Failed to join room: ${error}`);
-        socket.emit("error", "Failed to join room");
+        socket.emit("room-updated", room);
+        io.to(roomId).emit("player-joined", room);
       }
-    });
+    );
 
-    socket.on("rejoin-room", (data: { roomId: string; playerId: string }) => {
-      try {
-        const { roomId, playerId } = data;
-
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code format");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "rejoin-room",
+      eventArgs.rejoinRoom,
+      ([{ roomId, playerId }], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
-        }
+        if (!room) return fail("Room not found");
 
         const player = room.players.find((p) => p.id === playerId);
-        if (!player) {
-          socket.emit("error", "Player not found in room");
-          return;
-        }
+        if (!player) return fail("Player not found in room");
 
         const oldSocketId = player.socketId;
         player.socketId = socket.id;
@@ -183,73 +149,55 @@ export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
 
         if (oldSocketId && pendingDisconnects.has(oldSocketId)) {
           const pending = pendingDisconnects.get(oldSocketId);
-          if (pending) {
-            clearTimeout(pending.timeout);
-          }
+          if (pending) clearTimeout(pending.timeout);
           pendingDisconnects.delete(oldSocketId);
         }
 
-        logger.success(
-          `✅ Player ${player.name} rejoined room ${roomId} (socket: ${oldSocketId} → ${socket.id})`
-        );
+        logger.success(`Player ${player.name} rejoined room ${roomId}`);
 
         socket.emit("room-updated", room);
 
         if (room.gameState !== "waiting") {
-          const playerView = GameLogic.getPlayerView(room, playerId);
-          socket.emit("game-started", playerView);
-          logger.info(`⚡ Resent game-started to rejoined player in ${roomId}`);
+          socket.emit("game-started", GameLogic.getPlayerView(room, playerId));
         }
 
         io.to(roomId).emit("room-updated", room);
-      } catch (error) {
-        logger.error(`Failed to rejoin room: ${error}`);
-        socket.emit("error", "Failed to rejoin room");
       }
-    });
+    );
 
-    socket.on("leave-room", (roomId) => {
-      try {
-        if (!isValidRoomId(roomId)) {
-          socket.emit("error", "Invalid room code");
-          return;
-        }
-
+    registerEvent(
+      socket,
+      allow,
+      "leave-room",
+      eventArgs.roomOnly,
+      ([roomId], { fail }) => {
         const room = roomManager.getRoom(roomId);
-        if (!room) {
-          socket.emit("error", "Room not found");
-          return;
-        }
+        if (!room) return fail("Room not found");
 
         const player = room.players.find((p) => p.socketId === socket.id);
         if (!player) {
           socket.leave(roomId);
-          logger.socket(
-            `Player with socket ${socket.id} not found in room ${roomId}`
-          );
           return;
         }
 
         if (room.gameState === "assigning") {
           logger.player(
-            `⚠️ Player ${player.name} left during assignment - removing and ending round`
+            `Player ${player.name} left during assignment - ending round`
           );
 
           roomManager.removePlayer(roomId, player.id);
           socket.leave(roomId);
 
-          const updatedRoom = roomManager.getRoom(room.id);
+          const updatedRoom = roomManager.getRoom(roomId);
           if (updatedRoom) {
             updatedRoom.gameState = "finished";
-            roomManager.updateRoom(room.id, updatedRoom);
-            io.to(room.id).emit("player-left", updatedRoom);
-            io.to(room.id).emit("round-ended", updatedRoom);
-            io.to(room.id).emit("info", {
+            io.to(roomId).emit("player-left", updatedRoom);
+            io.to(roomId).emit("round-ended", updatedRoom);
+            io.to(roomId).emit("info", {
               message: `${player.name} saiu durante a atribuição. Round encerrado.`,
               reason: "player-left-during-assignment",
             });
           }
-
           return;
         }
 
@@ -257,16 +205,11 @@ export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
         socket.leave(roomId);
 
         const updatedRoom = roomManager.getRoom(roomId);
-        if (updatedRoom) {
-          io.to(roomId).emit("player-left", updatedRoom);
-        }
+        if (updatedRoom) io.to(roomId).emit("player-left", updatedRoom);
 
         logger.success(`Player ${player.name} left room ${roomId}`);
-      } catch (error) {
-        logger.error(`Failed to leave room: ${error}`);
-        socket.emit("error", "Failed to leave room");
       }
-    });
+    );
 
     socket.on("disconnect", () => {
       logger.socket(`Client disconnected: ${socket.id}`);
@@ -344,7 +287,7 @@ export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
           }
 
           pendingDisconnects.delete(socket.id);
-        }, RECONNECT_GRACE_PERIOD_MS);
+        }, config.reconnectGraceMs);
 
         addPendingDisconnect(socket.id, {
           roomId: room.id,
@@ -353,7 +296,7 @@ export function setupRoomHandlers(io: Server, roomManager: RoomManager) {
         });
 
         logger.socket(
-          `⏳ Grace period started (${RECONNECT_GRACE_PERIOD_MS}ms) for ${player.name} in ${room.id}`
+          `⏳ Grace period started (${config.reconnectGraceMs}ms) for ${player.name} in ${room.id}`
         );
       }
     });

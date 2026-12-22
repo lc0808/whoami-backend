@@ -9,6 +9,8 @@ import { GameMode, PresetCategory } from "../types/index.js";
 export class RoomManager {
   private rooms: Map<string, Room> = new Map();
 
+  constructor(private readonly maxRooms: number = Infinity) {}
+
   /**
    * Creates a new game room
    * @param ownerId - ID of the room owner
@@ -22,7 +24,7 @@ export class RoomManager {
     gameMode: GameMode,
     presetCategory?: PresetCategory
   ): Room {
-    const roomId = generateRoomId();
+    const roomId = generateRoomId((candidate) => this.rooms.has(candidate));
 
     const room: Room = {
       id: roomId,
@@ -45,6 +47,13 @@ export class RoomManager {
     this.rooms.set(roomId, room);
     logger.room(`Created room ${roomId}`);
     return room;
+  }
+
+  /**
+   * Indica se o servidor atingiu o limite de salas simultâneas.
+   */
+  isFull(): boolean {
+    return this.rooms.size >= this.maxRooms;
   }
 
   /**

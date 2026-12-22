@@ -36,5 +36,3 @@ export class CleanupService {
     }
   }
 }
-
-export default new CleanupService();
