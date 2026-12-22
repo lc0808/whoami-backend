@@ -38,6 +38,7 @@ Textos de UI ficam no front, por `ErrorCode`.
 | `game:assign` | `{ character }`                               | `{}`                                | Jogador; `assigning` (alvo definido pelo servidor) |
 | `round:end`   | `{}`                                          | `{}`                                | Dono; `assigning` ou `playing`         |
 | `round:new`   | `{}`                                          | `{}`                                | Dono; `finished`                       |
+| `sys:probe`   | `{}`                                          | `{ serverNow }`                     | Qualquer socket; o front usa ao voltar do segundo plano para detectar socket morto |
 
 ## Servidor → cliente
 

@@ -56,6 +56,20 @@ describe("handshake", () => {
   });
 });
 
+describe("sonda de conexão", () => {
+  it("sys:probe responde com ack mesmo sem sessão", async () => {
+    // Arrange
+    server = await startServer();
+    const client = await server.connect();
+
+    // Act
+    const ack = await emitAck<{ serverNow: number }>(client, "sys:probe");
+
+    // Assert
+    expect(ack.ok && typeof ack.data.serverNow).toBe("number");
+  });
+});
+
 describe("queda não é saída", () => {
   it("jogador cai no meio da rodada e volta com a mesma visão", async () => {
     // Arrange

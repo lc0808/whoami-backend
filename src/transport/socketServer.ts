@@ -175,6 +175,10 @@ export function attachSocketServer(
       return {};
     });
 
+    registerEvent(socket, data.allow, "sys:probe", schemas.empty, () => ({
+      serverNow: Date.now(),
+    }));
+
     socket.on("disconnect", () => {
       if (data.session) service.disconnect(data.session, socket.id);
     });
