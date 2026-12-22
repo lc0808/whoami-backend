@@ -1,77 +1,55 @@
 import type { Socket } from "socket.io";
 import type { z } from "zod";
+import { ErrorCode, type Ack } from "../protocol/contract.js";
+import { GameError } from "../application/GameError.js";
 import { logger } from "../utils/logger.js";
 
-export type Ack = (response: unknown) => void;
-
-/** Resposta de falha: chama o ack (se houver) ou emite o `error` legado. */
-export type FailFn = (message: string) => void;
-
-export interface EventContext {
-  ack: Ack | undefined;
-  fail: FailFn;
-}
-
-export interface RegisterOptions {
-  /** Formata a falha quando o evento responde por ack (ex.: `{ error }`). */
-  ackError?: (message: string) => unknown;
-}
-
 /**
- * Registra um evento no socket validando os argumentos com Zod, aplicando rate limit
- * e isolando exceções, para que payload malformado nunca derrube o processo.
+ * Registra um evento no socket: aplica rate limit, valida o payload com Zod, chama o
+ * caso de uso e responde no envelope `Ack`. Nenhuma exceção escapa para o Socket.IO.
  */
-export function registerEvent<S extends z.ZodTypeAny>(
+export function registerEvent<S extends z.ZodTypeAny, T>(
   socket: Socket,
   allow: () => boolean,
   event: string,
   schema: S,
-  handler: (args: z.infer<S>, ctx: EventContext) => void,
-  options: RegisterOptions = {}
+  handler: (payload: z.infer<S>) => T
 ): void {
   socket.on(event, (...raw: unknown[]) => {
     const last = raw[raw.length - 1];
-    const ack = typeof last === "function" ? (last as Ack) : undefined;
-    const args = ack ? raw.slice(0, -1) : raw;
+    const ack =
+      typeof last === "function" ? (last as (r: Ack<T>) => void) : undefined;
+    const payload = typeof raw[0] === "function" ? undefined : raw[0];
 
-    const fail: FailFn = (message) => {
-      if (ack && options.ackError) {
-        safeAck(ack, options.ackError(message));
-      } else {
-        socket.emit("error", message);
+    const reply = (response: Ack<T>) => {
+      if (!ack) return;
+      try {
+        ack(response);
+      } catch (error) {
+        logger.error(`Ack callback failed: ${error}`);
       }
     };
 
     if (!allow()) {
       logger.info(`Rate limit exceeded on ${event} by ${socket.id}`);
-      fail("Too many requests");
-      return;
+      return reply({ ok: false, code: ErrorCode.RATE_LIMITED });
     }
 
-    const parsed = schema.safeParse(args);
+    const parsed = schema.safeParse(payload);
     if (!parsed.success) {
       logger.info(`Invalid payload on ${event} from ${socket.id}`);
-      fail("Invalid payload");
-      return;
+      return reply({ ok: false, code: ErrorCode.INVALID_PAYLOAD });
     }
 
     try {
-      handler(parsed.data, {
-        ack: ack ? (response) => safeAck(ack, response) : undefined,
-        fail,
-      });
+      reply({ ok: true, data: handler(parsed.data) });
     } catch (error) {
+      if (error instanceof GameError) {
+        logger.info(`Refused ${event}: ${error.code}`);
+        return reply({ ok: false, code: error.code });
+      }
       logger.error(`Unhandled error on ${event}: ${error}`);
-      fail("Internal error");
+      reply({ ok: false, code: ErrorCode.INTERNAL });
     }
   });
-}
-
-/** Chama o ack do cliente sem deixar uma exceção escapar para o Socket.IO. */
-function safeAck(ack: Ack, response: unknown): void {
-  try {
-    ack(response);
-  } catch (error) {
-    logger.error(`Ack callback failed: ${error}`);
-  }
 }
